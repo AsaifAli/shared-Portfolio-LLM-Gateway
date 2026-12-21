@@ -167,3 +167,123 @@ def test_unknown_usage_consumes_the_full_reservation_and_settlement_is_idempoten
         return reserved, first, second, blocked
 
     assert run(exercise()) == (True, True, False, False)
+
+
+
+from fastapi.testclient import TestClient
+
+import app.main as main_module
+from app.config import settings
+from app.security import decode_jwt, store as gateway_store
+
+
+client = TestClient(main_module.app)
+
+
+@pytest.fixture
+def isolated_gateway(monkeypatch):
+    monkeypatch.setattr(gateway_store, "_redis", None)
+    gateway_store._memory.clear()
+    gateway_store._memory_budget_counters.clear()
+    gateway_store._memory_budget_reservations.clear()
+    monkeypatch.setattr(settings, "daily_token_budget_per_owner", 0)
+    monkeypatch.setattr(settings, "daily_token_budget_per_session", 0)
+    monkeypatch.setattr(settings, "max_output_tokens", 10)
+    yield
+    gateway_store._memory.clear()
+    gateway_store._memory_budget_counters.clear()
+    gateway_store._memory_budget_reservations.clear()
+
+
+def _create_portfolio_session() -> str:
+    response = client.post(
+        "/v1/demo/session",
+        json={
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "api_key": "test-provider-key-123456",
+            "project": "portfolio",
+            "ttl_seconds": 600,
+        },
+    )
+    assert response.status_code == 200
+    return response.json()["access_token"]
+
+
+def _daily_owner_counter_key(owner_scope: str, counter: str) -> str:
+    owner_digest = __import__("hashlib").sha256(owner_scope.encode("utf-8")).hexdigest()
+    bucket = __import__("time").strftime("%Y%m%d", __import__("time").gmtime())
+    return f"llm:usage:{{{owner_digest}:{bucket}}}:owner:{counter}"
+
+
+def test_chat_completion_rejects_owner_budget_before_provider_call(isolated_gateway, monkeypatch):
+    settings.daily_token_budget_per_owner = 25
+    token = _create_portfolio_session()
+    provider_called = False
+
+    async def unexpected_provider_call(*_args, **_kwargs):
+        nonlocal provider_called
+        provider_called = True
+        raise AssertionError("Provider must not be called when the owner budget is exhausted.")
+
+    monkeypatch.setattr(main_module, "complete", unexpected_provider_call)
+    response = client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+
+    assert response.status_code == 429
+    assert "daily Gateway token budget" in response.json()["detail"]
+    assert provider_called is False
+
+
+def test_chat_completion_settles_actual_provider_usage(isolated_gateway, monkeypatch):
+    settings.daily_token_budget_per_owner = 1000
+    settings.daily_token_budget_per_session = 1000
+    token = _create_portfolio_session()
+    claims = decode_jwt(token)
+
+    async def fake_complete(*_args, **_kwargs):
+        return {
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5},
+        }
+
+    monkeypatch.setattr(main_module, "complete", fake_complete)
+    response = client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+
+    assert response.status_code == 200
+    assert gateway_store._memory_budget_counters[_daily_owner_counter_key(claims["owner_scope"], "used")][1] == 5
+    assert gateway_store._memory_budget_counters[_daily_owner_counter_key(claims["owner_scope"], "reserved")][1] == 0
+
+
+def test_chat_completion_provider_failure_conservatively_consumes_reservation(isolated_gateway, monkeypatch):
+    settings.daily_token_budget_per_owner = 1000
+    token = _create_portfolio_session()
+    claims = decode_jwt(token)
+
+    async def failing_complete(*_args, **_kwargs):
+        raise RuntimeError("simulated provider failure")
+
+    monkeypatch.setattr(main_module, "complete", failing_complete)
+    non_raising_client = TestClient(main_module.app, raise_server_exceptions=False)
+    response = non_raising_client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+
+    expected_reservation = main_module._usage_reservation_upper_bound(
+        {"messages": [{"role": "user", "content": "Hello"}]},
+        max_output_tokens=settings.max_output_tokens,
+    )
+    assert response.status_code == 500
+    assert gateway_store._memory_budget_counters[_daily_owner_counter_key(claims["owner_scope"], "used")][1] == expected_reservation
+    assert gateway_store._memory_budget_counters[_daily_owner_counter_key(claims["owner_scope"], "reserved")][1] == 0

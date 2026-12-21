@@ -8,6 +8,7 @@ import re
 import logging
 import secrets
 import time
+import threading
 from typing import Any
 
 import httpx
@@ -19,6 +20,57 @@ from .config import ALLOWED_HANDOFF_PROJECTS, settings
 
 
 logger = logging.getLogger(__name__)
+
+
+_RESERVE_USAGE_BUDGET_SCRIPT = """
+local amount = tonumber(ARGV[1])
+local owner_limit = tonumber(ARGV[2])
+local session_limit = tonumber(ARGV[3])
+local ttl = tonumber(ARGV[4])
+if redis.call('EXISTS', KEYS[5]) == 1 then
+  return {0, 3}
+end
+local owner_used = tonumber(redis.call('GET', KEYS[1]) or '0')
+local owner_reserved = tonumber(redis.call('GET', KEYS[2]) or '0')
+local session_used = tonumber(redis.call('GET', KEYS[3]) or '0')
+local session_reserved = tonumber(redis.call('GET', KEYS[4]) or '0')
+if owner_limit > 0 and owner_used + owner_reserved + amount > owner_limit then
+  return {0, 1}
+end
+if session_limit > 0 and session_used + session_reserved + amount > session_limit then
+  return {0, 2}
+end
+redis.call('INCRBY', KEYS[2], amount)
+redis.call('INCRBY', KEYS[4], amount)
+redis.call('EXPIRE', KEYS[2], ttl)
+redis.call('EXPIRE', KEYS[4], ttl)
+redis.call('SET', KEYS[5], tostring(amount), 'EX', ttl)
+return {1, 0}
+"""
+
+_SETTLE_USAGE_BUDGET_SCRIPT = """
+local reserved = tonumber(redis.call('GET', KEYS[5]) or '')
+if not reserved then
+  return 0
+end
+local actual = tonumber(ARGV[1])
+if actual < 0 then
+  actual = reserved
+end
+actual = math.max(0, math.floor(actual))
+redis.call('DECRBY', KEYS[2], reserved)
+redis.call('DECRBY', KEYS[4], reserved)
+if actual > 0 then
+  redis.call('INCRBY', KEYS[1], actual)
+  redis.call('INCRBY', KEYS[3], actual)
+end
+redis.call('EXPIRE', KEYS[1], ARGV[2])
+redis.call('EXPIRE', KEYS[3], ARGV[2])
+redis.call('EXPIRE', KEYS[2], ARGV[2])
+redis.call('EXPIRE', KEYS[4], ARGV[2])
+redis.call('DEL', KEYS[5])
+return 1
+"""
 
 
 class SessionStoreUnavailable(RuntimeError):
@@ -36,6 +88,9 @@ class SessionStore:
     def __init__(self, redis_client: Any | None = None) -> None:
         self._redis = redis_client
         self._memory: dict[str, tuple[float, str]] = {}
+        self._memory_budget_counters: dict[str, tuple[float, int]] = {}
+        self._memory_budget_reservations: dict[str, tuple[str, str, str, str, int, float]] = {}
+        self._memory_budget_lock = threading.RLock()
 
         if self._redis is not None:
             return
@@ -259,6 +314,188 @@ class SessionStore:
         )
 
         return count
+
+    @staticmethod
+    def _usage_budget_keys(
+        owner_scope: str,
+        session_id: str,
+        reservation_id: str,
+        bucket_id: str | None = None,
+    ) -> tuple[str, str, str, str, str]:
+        owner_digest = hashlib.sha256(owner_scope.encode("utf-8")).hexdigest()
+        session_digest = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+        reservation_digest = hashlib.sha256(reservation_id.encode("utf-8")).hexdigest()
+        bucket = bucket_id or time.strftime("%Y%m%d", time.gmtime())
+        if not re.fullmatch(r"[0-9]{8}", bucket):
+            raise ValueError("Usage budget bucket must be a UTC date in YYYYMMDD form")
+        # Keep all keys in the same Redis Cluster hash slot for atomic Lua execution.
+        prefix = f"llm:usage:{{{owner_digest}:{bucket}}}"
+        return (
+            f"{prefix}:owner:used",
+            f"{prefix}:owner:reserved",
+            f"{prefix}:session:{session_digest}:used",
+            f"{prefix}:session:{session_digest}:reserved",
+            f"{prefix}:reservation:{reservation_digest}",
+        )
+
+    async def reserve_usage_budget(
+        self,
+        *,
+        owner_scope: str,
+        session_id: str,
+        reservation_id: str,
+        reserved_tokens: int,
+        owner_limit: int,
+        session_limit: int,
+        ttl_seconds: int,
+        bucket_id: str | None = None,
+    ) -> bool:
+        """Atomically reserve conservative token capacity for one inference request.
+
+        Zero disables a corresponding limit. Reservations count against both
+        the stable workspace owner and individual session until settlement.
+        """
+        if not owner_scope or len(owner_scope) > 256:
+            raise ValueError("A valid usage-budget owner scope is required")
+        if not session_id or len(session_id) > 256:
+            raise ValueError("A valid usage-budget session ID is required")
+        if not reservation_id or len(reservation_id) > 128:
+            raise ValueError("A bounded usage-budget reservation ID is required")
+        if isinstance(reserved_tokens, bool) or not isinstance(reserved_tokens, int) or reserved_tokens < 1:
+            raise ValueError("reserved_tokens must be a positive integer")
+        for name, value in (("owner_limit", owner_limit), ("session_limit", session_limit)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
+        if not isinstance(ttl_seconds, int) or isinstance(ttl_seconds, bool) or ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive")
+
+        keys = self._usage_budget_keys(owner_scope, session_id, reservation_id, bucket_id)
+        if self._redis is not None:
+            try:
+                result = await self._redis.eval(
+                    _RESERVE_USAGE_BUDGET_SCRIPT,
+                    keys=list(keys),
+                    args=[reserved_tokens, owner_limit, session_limit, ttl_seconds],
+                )
+                return bool(result and int(result[0]) == 1)
+            except Exception as exc:
+                raise self._redis_failure("reserve_usage_budget", exc) from exc
+
+        now = time.monotonic()
+        owner_used_key, owner_reserved_key, session_used_key, session_reserved_key, reservation_key = keys
+        with self._memory_budget_lock:
+            existing = self._memory_budget_reservations.get(reservation_key)
+            if existing and now < existing[5]:
+                return False
+            if existing:
+                self._memory_budget_reservations.pop(reservation_key, None)
+
+            def read_counter(key: str) -> int:
+                item = self._memory_budget_counters.get(key)
+                if item is None:
+                    return 0
+                expiry, amount = item
+                if now >= expiry:
+                    self._memory_budget_counters.pop(key, None)
+                    return 0
+                return amount
+
+            owner_total = read_counter(owner_used_key) + read_counter(owner_reserved_key)
+            session_total = read_counter(session_used_key) + read_counter(session_reserved_key)
+            if owner_limit and owner_total + reserved_tokens > owner_limit:
+                return False
+            if session_limit and session_total + reserved_tokens > session_limit:
+                return False
+
+            expiry = now + ttl_seconds
+            self._memory_budget_counters[owner_reserved_key] = (
+                expiry, read_counter(owner_reserved_key) + reserved_tokens
+            )
+            self._memory_budget_counters[session_reserved_key] = (
+                expiry, read_counter(session_reserved_key) + reserved_tokens
+            )
+            self._memory_budget_reservations[reservation_key] = (
+                owner_used_key,
+                owner_reserved_key,
+                session_used_key,
+                session_reserved_key,
+                reserved_tokens,
+                expiry,
+            )
+            return True
+
+    async def settle_usage_budget(
+        self,
+        *,
+        owner_scope: str,
+        session_id: str,
+        reservation_id: str,
+        actual_tokens: int | None,
+        ttl_seconds: int,
+        bucket_id: str | None = None,
+    ) -> bool:
+        """Settle a reservation once; unknown provider usage consumes the full reserve."""
+        if actual_tokens is not None and (
+            isinstance(actual_tokens, bool)
+            or not isinstance(actual_tokens, int)
+            or actual_tokens < 0
+        ):
+            raise ValueError("actual_tokens must be a non-negative integer or None")
+        if not isinstance(ttl_seconds, int) or isinstance(ttl_seconds, bool) or ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive")
+
+        keys = self._usage_budget_keys(owner_scope, session_id, reservation_id, bucket_id)
+        actual = -1 if actual_tokens is None else actual_tokens
+        if self._redis is not None:
+            try:
+                result = await self._redis.eval(
+                    _SETTLE_USAGE_BUDGET_SCRIPT,
+                    keys=list(keys),
+                    args=[actual, ttl_seconds],
+                )
+                return bool(int(result or 0))
+            except Exception as exc:
+                raise self._redis_failure("settle_usage_budget", exc) from exc
+
+        now = time.monotonic()
+        owner_used_key, owner_reserved_key, session_used_key, session_reserved_key, reservation_key = keys
+        with self._memory_budget_lock:
+            reservation = self._memory_budget_reservations.pop(reservation_key, None)
+            if reservation is None:
+                return False
+            (
+                owner_used_key,
+                owner_reserved_key,
+                session_used_key,
+                session_reserved_key,
+                reserved,
+                expiry,
+            ) = reservation
+            if now >= expiry:
+                return False
+
+            def read_counter(key: str) -> int:
+                item = self._memory_budget_counters.get(key)
+                if item is None:
+                    return 0
+                counter_expiry, amount = item
+                if now >= counter_expiry:
+                    self._memory_budget_counters.pop(key, None)
+                    return 0
+                return amount
+
+            owner_reserved = max(0, read_counter(owner_reserved_key) - reserved)
+            session_reserved = max(0, read_counter(session_reserved_key) - reserved)
+            self._memory_budget_counters[owner_reserved_key] = (expiry, owner_reserved)
+            self._memory_budget_counters[session_reserved_key] = (expiry, session_reserved)
+            consumed = reserved if actual_tokens is None else actual_tokens
+            self._memory_budget_counters[owner_used_key] = (
+                expiry, read_counter(owner_used_key) + consumed
+            )
+            self._memory_budget_counters[session_used_key] = (
+                expiry, read_counter(session_used_key) + consumed
+            )
+            return True
 
 
 store = SessionStore()

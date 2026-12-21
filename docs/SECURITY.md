@@ -82,3 +82,30 @@ Code-level remediations covered by this CI run:
 The documented workspace HMAC assertion remains replayable during its 60-second timestamp validity window. Closing that requires a coordinated nonce change in the external Studio Worker and Gateway; this repo deliberately does not break the existing producer contract.
 
 These are source and CI results, not a live provider or production key-rotation acceptance.
+
+
+## Daily usage allowances — code-level control
+
+The Gateway now supports optional UTC-day token allowances for both the stable
+owner scope and an individual Gateway session:
+
+- `DAILY_TOKEN_BUDGET_PER_OWNER` applies across all sessions that share a verified
+  workspace/Supabase owner scope.
+- `DAILY_TOKEN_BUDGET_PER_SESSION` applies to one Gateway session.
+- Both default to `0` (disabled). Positive values are token allowances, not USD
+  spend ceilings or provider billing controls.
+
+The inference route reserves capacity atomically in Redis before calling the
+provider. Reservation keys are hashed and share a Redis Cluster hash tag so the
+Lua operation updates owner and session counters together. Provider-reported
+usage settles the reservation. A provider failure or missing usage metadata
+conservatively consumes the full reservation; an unavailable settlement leaves
+the reservation in place until the UTC-day TTL expires. A reservation backend
+failure returns a non-success response and does not fall back to local memory.
+
+Regression coverage includes concurrent reservation races, owner/session
+separation, actual-usage reconciliation, duplicate settlement, unknown-usage
+conservatism, rejection before provider invocation, and provider-rate-limit
+status preservation. These are code and GitHub Actions checks; configure limits
+only after choosing explicit token allowances for the expected workload. They
+do not establish a provider invoice cap or live deployment acceptance.

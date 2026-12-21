@@ -63,3 +63,22 @@ Treat this as a deliberate current protocol limitation, not as a replay-proof as
 
 ## AI audit prompt
 Act as a Principal Application Security Engineer. Audit all 20 controls and cite exact file/line evidence. Mark PASS, PARTIAL, FAIL or N/A without assuming absence means pass. For each finding state exploit preconditions, impact, minimal safe patch, and regression test. Separate code controls from deployment controls. Do not print credentials, tokens or secret values.
+## Coordinated remediation verification — 22 December 2026
+
+Latest Gateway code change: `07bb65658b781d1849330636642c71938323b425` (verification-only JWT key rotation). The following documentation commit also records the workspace assertion replay boundary.
+
+Latest inspected GitHub Actions run: [CI run 50875877264](https://github.com/AsaifAli/shared-Portfolio-LLM-Gateway/actions/runs/50875877264), successful.
+
+- Python compile check: passed.
+- Gateway tests: **106 passed, 1 skipped**.
+
+Code-level remediations covered by this CI run:
+
+- Chat completion message role/content validation and nested payload depth/node/field limits, without adding a validation dependency.
+- Existing request-byte limits remain in force.
+- New JWTs are signed only with the current `GATEWAY_JWT_SECRET`; explicitly configured previous keys are verification-only during a bounded rotation overlap.
+- Regression tests cover old-key verification, current-key signing and rejection after the previous key is removed.
+
+The documented workspace HMAC assertion remains replayable during its 60-second timestamp validity window. Closing that requires a coordinated nonce change in the external Studio Worker and Gateway; this repo deliberately does not break the existing producer contract.
+
+These are source and CI results, not a live provider or production key-rotation acceptance.

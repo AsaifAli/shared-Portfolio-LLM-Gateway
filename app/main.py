@@ -759,42 +759,24 @@ async def chat_completions(
             api_key,
             body,
         )
-    except Exception:
-        await _settle_daily_usage(reservation, None)
-        raise
-
-    await _settle_daily_usage(reservation, _usage_tokens(response))
-    try:
-        if hasattr(response, "model_dump"):
-            return JSONResponse(
-                content=response.model_dump()
-            )
-
-        return JSONResponse(
-            content=dict(response)
-        )
-
     except ProviderRateLimitError as exc:
+        await _settle_daily_usage(reservation, None)
         headers = {}
-
         if exc.retry_after:
             headers["Retry-After"] = exc.retry_after
-
         return JSONResponse(
             status_code=429,
             headers=headers,
             content={
                 "error": {
-                    "message": (
-                        "The upstream provider rate-limited this request."
-                    ),
+                    "message": "The upstream provider rate-limited this request.",
                     "type": "rate_limit_error",
                     "code": "rate_limit",
                 }
             },
         )
-
     except ProviderError as exc:
+        await _settle_daily_usage(reservation, None)
         headers = {}
         if exc.retry_after:
             headers["Retry-After"] = exc.retry_after
@@ -809,3 +791,11 @@ async def chat_completions(
                 }
             },
         )
+    except Exception:
+        await _settle_daily_usage(reservation, None)
+        raise
+
+    await _settle_daily_usage(reservation, _usage_tokens(response))
+    if hasattr(response, "model_dump"):
+        return JSONResponse(content=response.model_dump())
+    return JSONResponse(content=dict(response))

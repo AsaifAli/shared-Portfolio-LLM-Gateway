@@ -22,6 +22,12 @@ The Gateway's existing encrypted provider-key store, short-lived bearer JWT, `se
 ## Important architectural note
 The Gateway returns a short-lived bearer JWT to its trusted calling service. The studio website's BFF stores that upstream token in a path-scoped HttpOnly cookie and never returns it to browser JavaScript. Other project applications must use a server-side proxy or an equally narrow, short-lived session boundary; do not place Gateway or provider credentials in localStorage. Keep short TTLs, project-scoped audiences, no-store responses and one-time server-side handoff.
 
+## Workspace identity assertion replay boundary
+
+The current `studio-workspace-v1` assertion is an HMAC over the workspace client record UUID and a Unix timestamp. The Gateway enforces a 60-second clock-skew window and derives a stable owner scope from the client UUID. The same valid assertion can therefore be replayed within that window to mint another short-lived session for the same workspace owner; the assertion is time-bounded and server-authenticated, but it is not nonce-bound or one-time.
+
+Treat this as a deliberate current protocol limitation, not as a replay-proof assertion. The assertion secret must remain server-only in the Studio Worker and Gateway; never expose the signature or secret to browser code or accept a client-supplied owner scope. Closing the replay window requires a coordinated Studio Worker + Gateway protocol change (a unique nonce/request ID stored and atomically consumed by the Gateway). Do not enable a nonce requirement in Gateway alone because the external Studio Worker currently emits the timestamped HMAC contract without a nonce.
+
 ## Remaining / recommended work
 1. Add strict validation for inbound message/tool JSON structures and enforce aggregate nested payload limits, not only top-level request bytes.
 2. **Key rotation:** patched with a verification-only overlap list. Set a new `GATEWAY_JWT_SECRET`, temporarily list the prior value in `GATEWAY_JWT_PREVIOUS_SECRETS`, wait at least the maximum issued session TTL (and verify revocation/active-session behavior), then remove the previous key. Never put the old key first or use it to sign new tokens. This is a single-active-key rotation model, not a multi-key `kid` registry.

@@ -58,16 +58,16 @@ if actual < 0 then
   actual = reserved
 end
 actual = math.max(0, math.floor(actual))
-redis.call('DECRBY', KEYS[2], reserved)
-redis.call('DECRBY', KEYS[4], reserved)
+local owner_reserved = tonumber(redis.call('GET', KEYS[2]) or '0')
+local session_reserved = tonumber(redis.call('GET', KEYS[4]) or '0')
+redis.call('SET', KEYS[2], tostring(math.max(0, owner_reserved - reserved)), 'EX', ARGV[2])
+redis.call('SET', KEYS[4], tostring(math.max(0, session_reserved - reserved)), 'EX', ARGV[2])
 if actual > 0 then
   redis.call('INCRBY', KEYS[1], actual)
   redis.call('INCRBY', KEYS[3], actual)
 end
 redis.call('EXPIRE', KEYS[1], ARGV[2])
 redis.call('EXPIRE', KEYS[3], ARGV[2])
-redis.call('EXPIRE', KEYS[2], ARGV[2])
-redis.call('EXPIRE', KEYS[4], ARGV[2])
 redis.call('DEL', KEYS[5])
 return 1
 """

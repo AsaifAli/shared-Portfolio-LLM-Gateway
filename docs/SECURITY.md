@@ -22,6 +22,12 @@ The Gateway's existing encrypted provider-key store, short-lived bearer JWT, `se
 ## Important architectural note
 The Gateway returns a short-lived bearer JWT to its trusted calling service. The studio website's BFF stores that upstream token in a path-scoped HttpOnly cookie and never returns it to browser JavaScript. Other project applications must use a server-side proxy or an equally narrow, short-lived session boundary; do not place Gateway or provider credentials in localStorage. Keep short TTLs, project-scoped audiences, no-store responses and one-time server-side handoff.
 
+## Optional daily token budgets
+
+The Gateway supports atomic UTC-day token allowances using `DAILY_TOKEN_BUDGET_PER_OWNER` and `DAILY_TOKEN_BUDGET_PER_SESSION`. A zero value disables the corresponding ceiling. Inference reserves a conservative input/output upper bound before provider execution and settles against provider-reported usage; if usage is unavailable, the reservation is consumed conservatively rather than recorded as zero.
+
+These controls are token quotas, not USD spend limits, per-provider billing enforcement, or a FlowPilot-specific financial budget. The repository defaults both values to disabled. No limit has been activated or a provider billing policy selected by this remediation pass. Operators must set explicit limits and monitor provider invoices separately before describing spend as capped.
+
 ## Workspace identity assertion replay boundary
 
 The current `studio-workspace-v1` assertion is an HMAC over the workspace client record UUID and a Unix timestamp. The Gateway enforces a 60-second clock-skew window and derives a stable owner scope from the client UUID. The same valid assertion can therefore be replayed within that window to mint another short-lived session for the same workspace owner; the assertion is time-bounded and server-authenticated, but it is not nonce-bound or one-time.

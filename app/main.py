@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from typing import Any
 import logging
 
@@ -534,6 +535,145 @@ async def revoke_session(
     return RevokeResponse()
 
 
+def _daily_budget_window() -> tuple[str, int]:
+    """Return the current UTC date bucket and seconds until its expiry."""
+    now = int(time.time())
+    bucket = time.strftime("%Y%m%d", time.gmtime(now))
+    ttl = 86400 - (now % 86400) + 60
+    return bucket, ttl
+
+
+def _usage_reservation_upper_bound(
+    body: dict[str, Any],
+    *,
+    max_output_tokens: int,
+) -> int:
+    """Conservatively reserve serialized input bytes plus the maximum output."""
+    messages = body.get("messages", [])
+    serialized = json.dumps(
+        messages,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+    input_upper_bound = len(serialized.encode("utf-8"))
+    requested_output = body.get("max_completion_tokens") or body.get("max_tokens") or max_output_tokens
+    output_upper_bound = min(max(1, int(requested_output)), max_output_tokens)
+    return max(1, input_upper_bound + output_upper_bound)
+
+
+def _usage_tokens(response: Any) -> int | None:
+    """Read provider-reported total tokens without interpreting missing usage as zero."""
+    usage = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
+    if usage is None:
+        return None
+
+    def value(name: str) -> int | None:
+        raw = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
+            return None
+        return int(raw)
+
+    total = value("total_tokens")
+    if total is not None:
+        return total
+    prompt = value("prompt_tokens")
+    completion = value("completion_tokens")
+    if prompt is None and completion is None:
+        return None
+    return (prompt or 0) + (completion or 0)
+
+
+def _stream_event_usage_tokens(event: str) -> int | None:
+    for line in str(event or "").splitlines():
+        if not line.startswith("data:"):
+            continue
+        raw = line[5:].strip()
+        if not raw or raw == "[DONE]":
+            continue
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict):
+            usage = _usage_tokens(payload)
+            if usage is not None:
+                return usage
+    return None
+
+
+async def _reserve_daily_usage(session: dict[str, Any], body: dict[str, Any]) -> dict[str, Any] | None:
+    owner_limit = settings.daily_token_budget_per_owner
+    session_limit = settings.daily_token_budget_per_session
+    if owner_limit <= 0 and session_limit <= 0:
+        return None
+
+    session_id = str(session.get("sid") or "").strip()
+    if not session_id:
+        raise HTTPException(status_code=401, detail="Invalid Gateway session.")
+    owner_scope = str(session.get("owner_scope") or owner_scope_for_session(session_id))
+    bucket_id, ttl_seconds = _daily_budget_window()
+    reservation_id = uuid.uuid4().hex
+    reserved_tokens = _usage_reservation_upper_bound(
+        body,
+        max_output_tokens=settings.max_output_tokens,
+    )
+    allowed = await store.reserve_usage_budget(
+        owner_scope=owner_scope,
+        session_id=session_id,
+        reservation_id=reservation_id,
+        reserved_tokens=reserved_tokens,
+        owner_limit=owner_limit,
+        session_limit=session_limit,
+        ttl_seconds=ttl_seconds,
+        bucket_id=bucket_id,
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="The daily Gateway token budget has been reached.",
+            headers={"Retry-After": str(ttl_seconds)},
+        )
+    return {
+        "owner_scope": owner_scope,
+        "session_id": session_id,
+        "reservation_id": reservation_id,
+        "ttl_seconds": ttl_seconds,
+        "bucket_id": bucket_id,
+    }
+
+
+async def _settle_daily_usage(
+    reservation: dict[str, Any] | None,
+    actual_tokens: int | None,
+) -> None:
+    if reservation is None:
+        return
+    try:
+        await store.settle_usage_budget(
+            **reservation,
+            actual_tokens=actual_tokens,
+        )
+    except SessionStoreUnavailable:
+        # Leave the Redis reservation to expire at the UTC-day boundary. This
+        # conservatively blocks more work rather than silently freeing budget.
+        logger.error("daily_usage_budget_settlement_unavailable")
+
+
+async def _budgeted_stream(
+    events: Any,
+    reservation: dict[str, Any] | None,
+):
+    actual_tokens = None
+    try:
+        async for event in events:
+            if actual_tokens is None:
+                actual_tokens = _stream_event_usage_tokens(event)
+            yield event
+    finally:
+        await _settle_daily_usage(reservation, actual_tokens)
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(
     payload: ChatCompletionRequest,
@@ -568,6 +708,7 @@ async def chat_completions(
     api_key = decrypt_secret(session["credential"])
 
     body = payload.model_dump(exclude_none=True)
+    reservation = await _reserve_daily_usage(session, body)
 
     if payload.stream:
         try:
@@ -580,6 +721,7 @@ async def chat_completions(
                 body,
             )
         except ProviderError as exc:
+            await _settle_daily_usage(reservation, None)
             headers = {}
             if exc.retry_after:
                 headers["Retry-After"] = exc.retry_after
@@ -596,7 +738,7 @@ async def chat_completions(
             )
 
         return StreamingResponse(
-            event_stream,
+            _budgeted_stream(event_stream, reservation),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache",
@@ -611,6 +753,7 @@ async def chat_completions(
             api_key,
             body,
         )
+        await _settle_daily_usage(reservation, _usage_tokens(response))
 
         if hasattr(response, "model_dump"):
             return JSONResponse(

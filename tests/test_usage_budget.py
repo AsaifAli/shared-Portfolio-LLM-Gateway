@@ -287,3 +287,30 @@ def test_chat_completion_provider_failure_conservatively_consumes_reservation(is
     assert response.status_code == 500
     assert gateway_store._memory_budget_counters[_daily_owner_counter_key(claims["owner_scope"], "used")][1] == expected_reservation
     assert gateway_store._memory_budget_counters[_daily_owner_counter_key(claims["owner_scope"], "reserved")][1] == 0
+
+
+def test_chat_completion_provider_rate_limit_keeps_safe_http_status_and_consumes_reservation(isolated_gateway, monkeypatch):
+    from app.llm import ProviderRateLimitError
+
+    settings.daily_token_budget_per_owner = 1000
+    token = _create_portfolio_session()
+    claims = decode_jwt(token)
+
+    async def rate_limited_complete(*_args, **_kwargs):
+        raise ProviderRateLimitError(retry_after="7")
+
+    monkeypatch.setattr(main_module, "complete", rate_limited_complete)
+    response = client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"messages": [{"role": "user", "content": "Hello"}]},
+    )
+
+    expected_reservation = main_module._usage_reservation_upper_bound(
+        {"messages": [{"role": "user", "content": "Hello"}]},
+        max_output_tokens=settings.max_output_tokens,
+    )
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "7"
+    assert gateway_store._memory_budget_counters[_daily_owner_counter_key(claims["owner_scope"], "used")][1] == expected_reservation
+    assert gateway_store._memory_budget_counters[_daily_owner_counter_key(claims["owner_scope"], "reserved")][1] == 0

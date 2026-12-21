@@ -226,6 +226,16 @@ class Settings:
             "6",
         )
 
+        # Optional UTC-day token budgets. Zero disables the corresponding budget.
+        self.daily_token_budget_per_owner = _read_int(
+            "DAILY_TOKEN_BUDGET_PER_OWNER",
+            "0",
+        )
+        self.daily_token_budget_per_session = _read_int(
+            "DAILY_TOKEN_BUDGET_PER_SESSION",
+            "0",
+        )
+
         # Request and model-output limits.
         self.max_input_bytes = _read_int(
             "MAX_INPUT_BYTES",
@@ -401,6 +411,13 @@ class Settings:
             raise RuntimeError(
                 "PROVIDER_TIMEOUT_SECONDS must be between 1 and 300"
             )
+
+        for name, value in (
+            ("DAILY_TOKEN_BUDGET_PER_OWNER", self.daily_token_budget_per_owner),
+            ("DAILY_TOKEN_BUDGET_PER_SESSION", self.daily_token_budget_per_session),
+        ):
+            if not 0 <= value <= 1_000_000_000:
+                raise RuntimeError(f"{name} must be between 0 and 1000000000")
 
     def _validate_encryption_key(self) -> None:
         if not self.encryption_key:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 import uuid
 from typing import Any
@@ -570,7 +571,12 @@ def _usage_tokens(response: Any) -> int | None:
 
     def value(name: str) -> int | None:
         raw = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
+        if (
+            isinstance(raw, bool)
+            or not isinstance(raw, (int, float))
+            or not math.isfinite(float(raw))
+            or raw < 0
+        ):
             return None
         return int(raw)
 
@@ -753,8 +759,12 @@ async def chat_completions(
             api_key,
             body,
         )
-        await _settle_daily_usage(reservation, _usage_tokens(response))
+    except Exception:
+        await _settle_daily_usage(reservation, None)
+        raise
 
+    await _settle_daily_usage(reservation, _usage_tokens(response))
+    try:
         if hasattr(response, "model_dump"):
             return JSONResponse(
                 content=response.model_dump()

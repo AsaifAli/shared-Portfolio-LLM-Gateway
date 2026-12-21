@@ -132,3 +132,36 @@ Run the repository's configured lint, test, and compile checks before deployment
 ## Portfolio positioning
 
 **Shared inference infrastructure** — secure BYOK sessions, provider abstraction, request-scoped routing, and predictable rate-limit/error behavior for multiple AI portfolio applications.
+
+
+## Optional daily token allowances
+
+The Gateway can enforce UTC-day token allowances at both the stable workspace-owner
+level and the individual session level. Configure these optional environment values
+on the Gateway service:
+
+```env
+DAILY_TOKEN_BUDGET_PER_OWNER=0
+DAILY_TOKEN_BUDGET_PER_SESSION=0
+```
+
+A value of `0` disables that limit (the default). Positive values are daily token
+allowances, not dollar budgets, invoices, or provider-side spending caps. The owner
+allowance is shared by sessions carrying the same verified owner scope; the session
+allowance is isolated to one Gateway session.
+
+Before inference, the Gateway atomically reserves a conservative allowance based on
+the serialized message payload size plus the request's output-token allowance, capped
+by `MAX_OUTPUT_TOKENS`. If the configured owner or session allowance would be
+exceeded, the request is rejected with HTTP 429 before contacting the provider.
+When the provider returns usage metadata, the reservation is reconciled to its
+reported token total. If usage metadata is unavailable or a provider request fails
+after reservation, the full reservation is retained for the current UTC day rather
+than assuming that the request was free. A Redis failure while reserving returns
+503; the Gateway does not fall back to process-local counters in production.
+
+These application-side token allowances are a guardrail, not a guarantee of the
+provider's invoice amount. Provider pricing, account quotas, and provider-side
+billing remain authoritative. Configure the limits explicitly after choosing
+allowances appropriate to the expected workload; do not infer them from USD cost
+estimates.

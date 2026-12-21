@@ -3,7 +3,7 @@
 This gateway handles user-provided provider API credentials and bearer session JWTs. Treat it as a high-value credential boundary. This review is based on visible source/configuration and is not a production penetration test.
 
 ## Observed controls
-- JWTs are signed with HS256 and require standard identity/expiry claims in `app/security.py`; runtime configuration requires at least 32 characters.
+- JWTs are signed with HS256 and require standard identity/expiry claims in `app/security.py`; runtime configuration requires at least 32 characters. The current `GATEWAY_JWT_SECRET` signs new tokens; optional comma-separated `GATEWAY_JWT_PREVIOUS_SECRETS` values are verification-only during rotation and must each be at least 32 characters.
 - Provider keys are encrypted before session persistence using Fernet; production requires an explicit encryption key and Redis.
 - Optional authenticated-owner binding is implemented: when `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` are configured, the Gateway verifies the supplied Supabase access token with `/auth/v1/user` (redirects/proxy environment disabled) and derives a stable opaque owner hash. Unauthenticated BYOK sessions remain supported but receive a separate per-session scope.
 - The owner scope is returned from Gateway status and carried through one-time project handoff; apps must compare it server-side, never accept a scope supplied in workflow payloads.
@@ -24,7 +24,7 @@ The Gateway returns a short-lived bearer JWT to its trusted calling service. The
 
 ## Remaining / recommended work
 1. Add strict validation for inbound message/tool JSON structures and enforce aggregate nested payload limits, not only top-level request bytes.
-2. Consider key rotation with key IDs and overlapping JWT verification keys; current JWT signing uses one configured secret.
+2. **Key rotation:** patched with a verification-only overlap list. Set a new `GATEWAY_JWT_SECRET`, temporarily list the prior value in `GATEWAY_JWT_PREVIOUS_SECRETS`, wait at least the maximum issued session TTL (and verify revocation/active-session behavior), then remove the previous key. Never put the old key first or use it to sign new tokens. This is a single-active-key rotation model, not a multi-key `kid` registry.
 3. Add a distributed edge/WAF rate limit in addition to Redis application limits.
 4. Add request ID propagation and redact all authorization/API-key values from proxy/APM logs.
 5. Verify the website session token storage and CSP in the actual frontend; HttpOnly cookie migration must be cross-application.
@@ -45,7 +45,7 @@ The Gateway returns a short-lived bearer JWT to its trusted calling service. The
 |09|MFA|EXTERNAL — enable for provider, GitHub and hosting admins|
 |10|Server-side permissions|PASS for inference — requires live session and validates project-bound handoff|
 |11|RLS|N/A — no application database|
-|12|JWT secret|PARTIAL — 256-bit length validation and expiry; no built-in multi-key rotation|
+|12|JWT secret|PASS for configured current/previous verification keys; operational rotation still requires a controlled overlap and expiry window|
 |13|Server-side API keys|PASS — provider keys encrypted and server-side|
 |14|No localStorage tokens|PARTIAL — studio website uses a path-scoped HttpOnly BFF cookie; other consuming apps still require individual review|
 |15|No default credentials|PASS in production config — missing secrets fail closed; verify deployment values|

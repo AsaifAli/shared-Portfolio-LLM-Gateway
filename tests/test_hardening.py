@@ -217,3 +217,63 @@ def test_chat_request_accepts_supported_multimodal_content_parts():
         ],
     }])
     assert len(request.messages) == 1
+
+
+
+def test_jwt_previous_secret_verifies_existing_tokens_but_new_tokens_use_current_secret(monkeypatch):
+    import jwt
+    from app.security import create_jwt, decode_jwt
+
+    previous = "previous-jwt-signing-secret-" + "p" * 40
+    current = "current-jwt-signing-secret-" + "c" * 40
+    monkeypatch.setattr(settings, "jwt_secret", previous)
+    monkeypatch.setattr(settings, "jwt_previous_secrets", [])
+    previous_token = create_jwt(
+        "session-rotation",
+        "openai",
+        "gpt-4o-mini",
+        "portfolio",
+        600,
+    )
+
+    monkeypatch.setattr(settings, "jwt_secret", current)
+    monkeypatch.setattr(settings, "jwt_previous_secrets", [previous])
+    assert decode_jwt(previous_token)["sid"] == "session-rotation"
+
+    new_token = create_jwt(
+        "session-current",
+        "openai",
+        "gpt-4o-mini",
+        "portfolio",
+        600,
+    )
+    new_claims = jwt.decode(
+        new_token,
+        current,
+        algorithms=["HS256"],
+        issuer="portfolio-llm-gateway",
+    )
+    assert new_claims["sid"] == "session-current"
+    with pytest.raises(jwt.InvalidTokenError):
+        jwt.decode(new_token, previous, algorithms=["HS256"])
+
+
+def test_jwt_previous_secret_is_rejected_after_rotation_overlap_is_removed(monkeypatch):
+    from fastapi import HTTPException
+    from app.security import create_jwt, decode_jwt
+
+    previous = "previous-jwt-signing-secret-" + "p" * 40
+    current = "current-jwt-signing-secret-" + "c" * 40
+    monkeypatch.setattr(settings, "jwt_secret", previous)
+    token = create_jwt(
+        "session-retired",
+        "openai",
+        "gpt-4o-mini",
+        "portfolio",
+        600,
+    )
+    monkeypatch.setattr(settings, "jwt_secret", current)
+    monkeypatch.setattr(settings, "jwt_previous_secrets", [])
+    with pytest.raises(HTTPException) as error:
+        decode_jwt(token)
+    assert error.value.status_code == 401

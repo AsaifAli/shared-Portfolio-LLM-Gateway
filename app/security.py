@@ -492,37 +492,48 @@ def create_jwt(
 
 
 def decode_jwt(token: str) -> dict[str, Any]:
-    if not settings.jwt_secret or len(settings.jwt_secret) < 32:
+    current_secret = str(settings.jwt_secret or "")
+    previous_secrets = list(getattr(settings, "jwt_previous_secrets", []) or [])
+    if len(current_secret) < 32:
         raise HTTPException(
             status_code=503,
             detail="Gateway JWT signing is not configured",
         )
 
-    try:
-        payload = jwt.decode(
-            token,
-            settings.jwt_secret,
-            algorithms=["HS256"],
-            issuer="portfolio-llm-gateway",
-            options={
-                "require": [
-                    "iss",
-                    "sub",
-                    "sid",
-                    "provider",
-                    "model",
-                    "project",
-                    "iat",
-                    "exp",
-                    "jti",
-                ],
-            },
-        )
-    except jwt.PyJWTError as exc:
+    payload = None
+    last_error: Exception | None = None
+    for signing_secret in [current_secret, *previous_secrets]:
+        if not isinstance(signing_secret, str) or len(signing_secret) < 32:
+            continue
+        try:
+            payload = jwt.decode(
+                token,
+                signing_secret,
+                algorithms=["HS256"],
+                issuer="portfolio-llm-gateway",
+                options={
+                    "require": [
+                        "iss",
+                        "sub",
+                        "sid",
+                        "provider",
+                        "model",
+                        "project",
+                        "iat",
+                        "exp",
+                        "jti",
+                    ],
+                },
+            )
+            break
+        except jwt.PyJWTError as exc:
+            last_error = exc
+
+    if payload is None:
         raise HTTPException(
             status_code=401,
             detail="Invalid or expired demo session",
-        ) from exc
+        ) from last_error
 
     if payload.get("sub") != payload.get("sid"):
         raise HTTPException(

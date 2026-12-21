@@ -186,6 +186,15 @@ class Settings:
             "",
         ).strip()
 
+        # Previous verification-only keys allow a bounded overlap during JWT
+        # rotation. New tokens are always signed with GATEWAY_JWT_SECRET.
+        previous_raw = os.getenv("GATEWAY_JWT_PREVIOUS_SECRETS", "")
+        self.jwt_previous_secrets = list(dict.fromkeys(
+            value.strip()
+            for value in previous_raw.split(",")
+            if value.strip() and value.strip() != self.jwt_secret
+        ))
+
         # Development and test environments receive an ephemeral secret
         # when one is not explicitly supplied.
         if not self.jwt_secret and self.environment != "production":
@@ -528,6 +537,10 @@ class Settings:
         if len(self.jwt_secret) < 32:
             raise RuntimeError(
                 "GATEWAY_JWT_SECRET must be at least 32 characters"
+            )
+        if any(len(secret) < 32 for secret in self.jwt_previous_secrets):
+            raise RuntimeError(
+                "Every GATEWAY_JWT_PREVIOUS_SECRETS value must be at least 32 characters"
             )
 
         self._validate_numeric_settings()

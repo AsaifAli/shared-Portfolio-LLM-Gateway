@@ -176,3 +176,44 @@ def test_readiness_endpoint():
 def test_session_status_requires_bearer_token():
     response = client.get("/v1/demo/session/status")
     assert response.status_code == 401
+
+
+
+def test_chat_request_rejects_messages_without_a_supported_role():
+    from pydantic import ValidationError
+    from app.models import ChatCompletionRequest
+
+    with pytest.raises(ValidationError, match="supported role"):
+        ChatCompletionRequest(messages=[{"role": "root", "content": "Hello"}])
+
+
+def test_chat_request_rejects_non_text_non_parts_message_content():
+    from pydantic import ValidationError
+    from app.models import ChatCompletionRequest
+
+    with pytest.raises(ValidationError, match="content must be text"):
+        ChatCompletionRequest(messages=[{"role": "user", "content": {"unexpected": "object"}}])
+
+
+def test_chat_request_rejects_excessive_nested_payload_depth():
+    from pydantic import ValidationError
+    from app.models import ChatCompletionRequest
+
+    nested = "leaf"
+    for _ in range(14):
+        nested = [nested]
+    with pytest.raises(ValidationError, match="nesting is too deep"):
+        ChatCompletionRequest(messages=[{"role": "user", "content": nested}])
+
+
+def test_chat_request_accepts_supported_multimodal_content_parts():
+    from app.models import ChatCompletionRequest
+
+    request = ChatCompletionRequest(messages=[{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Describe this image."},
+            {"type": "image_url", "image_url": {"url": "https://example.invalid/image.png"}},
+        ],
+    }])
+    assert len(request.messages) == 1

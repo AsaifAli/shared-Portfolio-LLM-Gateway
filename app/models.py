@@ -7,6 +7,7 @@ from pydantic import (
     ConfigDict,
     Field,
     field_validator,
+    model_validator,
 )
 
 
@@ -121,6 +122,34 @@ class ProvidersResponse(BaseModel):
     providers: list[ProviderModel]
 
 
+def _validate_bounded_payload(value: Any) -> None:
+    """Bound nested JSON accepted from clients before provider adaptation."""
+    pending = [(value, 0)]
+    nodes = 0
+    while pending:
+        current, depth = pending.pop()
+        nodes += 1
+        if nodes > 12000:
+            raise ValueError("Request contains too many nested values.")
+        if depth > 12:
+            raise ValueError("Request nesting is too deep.")
+        if isinstance(current, dict):
+            if len(current) > 128:
+                raise ValueError("Request object contains too many fields.")
+            if any(not isinstance(key, str) for key in current):
+                raise ValueError("Request object keys must be strings.")
+            pending.extend((item, depth + 1) for item in current.values())
+        elif isinstance(current, list):
+            if len(current) > 1024:
+                raise ValueError("Request array contains too many items.")
+            pending.extend((item, depth + 1) for item in current)
+        elif isinstance(current, str):
+            if len(current) > 1_000_000:
+                raise ValueError("Request string is too large.")
+        elif current is not None and not isinstance(current, (bool, int, float)):
+            raise ValueError("Request contains an unsupported value.")
+
+
 class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -164,6 +193,27 @@ class ChatCompletionRequest(BaseModel):
     stop: str | list[str] | None = None
     seed: int | None = None
     user: str | None = None
+
+    @field_validator("messages")
+    @classmethod
+    def validate_message_shapes(cls, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        allowed_roles = {"system", "developer", "user", "assistant", "tool"}
+        for message in messages:
+            role = message.get("role")
+            if not isinstance(role, str) or role not in allowed_roles:
+                raise ValueError("Every message must have a supported role.")
+            content = message.get("content")
+            if content is not None and not isinstance(content, (str, list)):
+                raise ValueError("Message content must be text, a content-parts array, or null.")
+            _validate_bounded_payload(message)
+        return messages
+
+    @model_validator(mode="after")
+    def validate_nested_request(self):
+        _validate_bounded_payload(self.model_dump(mode="python"))
+        if self.tools is not None and len(self.tools) > 64:
+            raise ValueError("At most 64 tools may be supplied.")
+        return self
 
 
 class RevokeResponse(BaseModel):

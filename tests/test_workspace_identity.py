@@ -6,7 +6,11 @@ import uuid
 import pytest
 from fastapi import HTTPException
 
-from app.security import owner_scope_for_workspace_client, settings
+from app.security import (
+    owner_scope_for_workspace_client,
+    workspace_identity_signature_payload,
+    settings,
+)
 
 
 def _signed_headers(client_id: str, secret: str, timestamp: int | None = None):
@@ -84,4 +88,56 @@ def test_workspace_client_identity_rejects_malformed_client_id(monkeypatch):
 
     with pytest.raises(HTTPException) as error:
         owner_scope_for_workspace_client("not-a-uuid", timestamp, signature)
+    assert error.value.status_code == 401
+
+
+def test_workspace_client_identity_v2_binds_a_unique_nonce_and_stable_owner_scope(monkeypatch):
+    secret = "workspace-identity-secret-" + "x" * 48
+    client_id = str(uuid.uuid4())
+    nonce = "A" * 32
+    timestamp = str(int(time.time()))
+    monkeypatch.setattr(settings, "workspace_identity_secret", secret)
+    signature = hmac.new(
+        secret.encode(),
+        workspace_identity_signature_payload(client_id.lower(), timestamp, nonce),
+        hashlib.sha256,
+    ).hexdigest()
+
+    first = owner_scope_for_workspace_client(client_id, timestamp, signature, nonce)
+    second = owner_scope_for_workspace_client(client_id, timestamp, signature, nonce)
+
+    assert len(first) == 64
+    assert first == second
+
+
+def test_workspace_client_identity_v2_rejects_nonce_mutation(monkeypatch):
+    secret = "workspace-identity-secret-" + "x" * 48
+    client_id = str(uuid.uuid4())
+    timestamp = str(int(time.time()))
+    nonce = "A" * 32
+    monkeypatch.setattr(settings, "workspace_identity_secret", secret)
+    signature = hmac.new(
+        secret.encode(),
+        workspace_identity_signature_payload(client_id.lower(), timestamp, nonce),
+        hashlib.sha256,
+    ).hexdigest()
+
+    with pytest.raises(HTTPException) as error:
+        owner_scope_for_workspace_client(client_id, timestamp, signature, "B" * 32)
+    assert error.value.status_code == 401
+
+
+def test_workspace_client_identity_v2_rejects_malformed_nonce(monkeypatch):
+    secret = "workspace-identity-secret-" + "x" * 48
+    client_id = str(uuid.uuid4())
+    timestamp = str(int(time.time()))
+    monkeypatch.setattr(settings, "workspace_identity_secret", secret)
+    signature = hmac.new(
+        secret.encode(),
+        workspace_identity_signature_payload(client_id.lower(), timestamp, "bad"),
+        hashlib.sha256,
+    ).hexdigest()
+
+    with pytest.raises(HTTPException) as error:
+        owner_scope_for_workspace_client(client_id, timestamp, signature, "bad")
     assert error.value.status_code == 401

@@ -89,6 +89,17 @@ MAX_OUTPUT_TOKENS=4096
 
 Required production configuration still includes the JWT secret, encryption key, Redis credentials, and model registry. The portfolio workbench reads suggested presets from `/v1/providers`; add or change these defaults through `MODEL_REGISTRY_JSON`. A user connecting their own provider account may instead enable the explicit custom-model option and enter a model ID supported by that provider. The Gateway validates the provider and model identifier and retains the choice only in that temporary session.
 
+## JWT signing-key rotation
+
+New Gateway JWTs include a `kid` header. Configure:
+
+- `GATEWAY_JWT_KEY_ID` — safe 1–64 character identifier for the active signing key (defaults to `primary`).
+- `GATEWAY_JWT_SECRET` — the active signing secret; new tokens are always signed with this value.
+- `GATEWAY_JWT_PREVIOUS_KEYS_JSON` — optional JSON object mapping up to five previous key IDs to verification-only secrets. A token with a `kid` is verified only with the key mapped to that exact ID; unknown IDs are rejected without fallback.
+- `GATEWAY_JWT_PREVIOUS_SECRETS` — legacy, comma-separated compatibility list (maximum five) for tokens issued before `kid` was introduced. It is used only when a token has no `kid`.
+
+All signing and previous verification secrets must contain at least 32 characters. Keep old secrets only for the maximum outstanding JWT/session lifetime plus a deployment overlap. After all old tokens have expired and all instances use the new key ID, remove the old key entry. Do not put secrets in source control, logs, browser state or workflow output. This is verification overlap, not a secret manager or automatic rotation service.
+
 ## Local setup
 
 ```bash

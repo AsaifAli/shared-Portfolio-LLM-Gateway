@@ -212,6 +212,36 @@ class SessionStore:
             value,
         )
 
+    async def set_if_absent(
+        self,
+        key: str,
+        value: str,
+        ttl: int,
+    ) -> bool:
+        """Atomically create a short-lived key only when it does not exist."""
+        if ttl <= 0:
+            raise ValueError("TTL must be positive")
+
+        if self._redis is not None:
+            try:
+                result = await self._redis.set(
+                    key,
+                    value,
+                    ex=ttl,
+                    nx=True,
+                )
+                return result in (True, "OK", b"OK")
+            except Exception as exc:
+                raise self._redis_failure("set_if_absent", exc) from exc
+
+        # This section contains no awaits, so the in-memory development
+        # implementation is atomic relative to other asyncio tasks.
+        self._purge_expired_memory_entries()
+        if key in self._memory:
+            return False
+        self._memory[key] = (time.monotonic() + ttl, value)
+        return True
+
     async def get(self, key: str) -> str | None:
         if self._redis is not None:
             try:
@@ -530,19 +560,26 @@ _WORKSPACE_CLIENT_ID = re.compile(
 )
 _WORKSPACE_TIMESTAMP = re.compile(r"^[0-9]{10}$")
 _WORKSPACE_SIGNATURE = re.compile(r"^[0-9a-f]{64}$")
-_WORKSPACE_IDENTITY_VERSION = "studio-workspace-v1"
+_WORKSPACE_NONCE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 _WORKSPACE_IDENTITY_MAX_SKEW_SECONDS = 60
 
 
-def workspace_identity_signature_payload(client_id: str, timestamp: str) -> bytes:
-    """Canonical payload shared by the Studio Worker and this Gateway."""
-    return f"{_WORKSPACE_IDENTITY_VERSION}\n{client_id}\n{timestamp}".encode("utf-8")
+def workspace_identity_signature_payload(
+    client_id: str,
+    timestamp: str,
+    nonce: str | None = None,
+) -> bytes:
+    """Canonical v1/v2 payload shared by the Studio Worker and this Gateway."""
+    if nonce is None:
+        return f"studio-workspace-v1\n{client_id}\n{timestamp}".encode("utf-8")
+    return f"studio-workspace-v2\n{client_id}\n{timestamp}\n{nonce}".encode("utf-8")
 
 
 def owner_scope_for_workspace_client(
     client_id: str,
     timestamp: str,
     signature: str,
+    nonce: str | None = None,
 ) -> str:
     """Validate a Studio-signed client identity and return its stable owner scope.
 
@@ -565,6 +602,13 @@ def owner_scope_for_workspace_client(
         or not _WORKSPACE_TIMESTAMP.fullmatch(timestamp)
         or not isinstance(signature, str)
         or not _WORKSPACE_SIGNATURE.fullmatch(signature)
+        or (
+            nonce is not None
+            and (
+                not isinstance(nonce, str)
+                or not _WORKSPACE_NONCE.fullmatch(nonce)
+            )
+        )
     ):
         raise HTTPException(status_code=401, detail="Invalid workspace identity assertion.")
 
@@ -575,7 +619,7 @@ def owner_scope_for_workspace_client(
 
     expected_signature = hmac.new(
         secret.encode("utf-8"),
-        workspace_identity_signature_payload(normalized_client_id, timestamp),
+        workspace_identity_signature_payload(normalized_client_id, timestamp, nonce),
         hashlib.sha256,
     ).hexdigest()
     if not hmac.compare_digest(expected_signature, signature):

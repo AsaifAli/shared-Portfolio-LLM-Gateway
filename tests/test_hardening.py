@@ -220,6 +220,30 @@ def test_chat_request_accepts_supported_multimodal_content_parts():
 
 
 
+def _legacy_jwt_without_key_id(secret, session_id):
+    import jwt
+    import time
+
+    now = int(time.time())
+    return jwt.encode(
+        {
+            "iss": "portfolio-llm-gateway",
+            "sub": session_id,
+            "sid": session_id,
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "project": "portfolio",
+            "session_project": "portfolio",
+            "owner_scope": "a" * 64,
+            "iat": now,
+            "exp": now + 600,
+            "jti": "legacy-rotation-test",
+        },
+        secret,
+        algorithm="HS256",
+    )
+
+
 def test_jwt_previous_secret_verifies_existing_tokens_but_new_tokens_use_current_secret(monkeypatch):
     import jwt
     from app.security import create_jwt, decode_jwt
@@ -228,13 +252,7 @@ def test_jwt_previous_secret_verifies_existing_tokens_but_new_tokens_use_current
     current = "current-jwt-signing-secret-" + "c" * 40
     monkeypatch.setattr(settings, "jwt_secret", previous)
     monkeypatch.setattr(settings, "jwt_previous_secrets", [])
-    previous_token = create_jwt(
-        "session-rotation",
-        "openai",
-        "gpt-4o-mini",
-        "portfolio",
-        600,
-    )
+    previous_token = _legacy_jwt_without_key_id(previous, "session-rotation")
 
     monkeypatch.setattr(settings, "jwt_secret", current)
     monkeypatch.setattr(settings, "jwt_previous_secrets", [previous])
@@ -265,13 +283,7 @@ def test_jwt_previous_secret_is_rejected_after_rotation_overlap_is_removed(monke
     previous = "previous-jwt-signing-secret-" + "p" * 40
     current = "current-jwt-signing-secret-" + "c" * 40
     monkeypatch.setattr(settings, "jwt_secret", previous)
-    token = create_jwt(
-        "session-retired",
-        "openai",
-        "gpt-4o-mini",
-        "portfolio",
-        600,
-    )
+    token = _legacy_jwt_without_key_id(previous, "session-retired")
     monkeypatch.setattr(settings, "jwt_secret", current)
     monkeypatch.setattr(settings, "jwt_previous_secrets", [])
     with pytest.raises(HTTPException) as error:

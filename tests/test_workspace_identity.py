@@ -6,7 +6,9 @@ import uuid
 import pytest
 from fastapi import HTTPException
 
+from app import main as main_module
 from app.security import (
+    SessionStore,
     owner_scope_for_workspace_client,
     workspace_identity_signature_payload,
     settings,
@@ -141,3 +143,39 @@ def test_workspace_client_identity_v2_rejects_malformed_nonce(monkeypatch):
     with pytest.raises(HTTPException) as error:
         owner_scope_for_workspace_client(client_id, timestamp, signature, "bad")
     assert error.value.status_code == 401
+
+
+
+def test_workspace_identity_nonce_is_consumed_once(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(main_module, "store", SessionStore(redis_client=None))
+    nonce = "C" * 32
+
+    async def verify():
+        await main_module._consume_workspace_identity_nonce(nonce)
+        with pytest.raises(HTTPException) as error:
+            await main_module._consume_workspace_identity_nonce(nonce)
+        assert error.value.status_code == 401
+        assert "already been used" in error.value.detail
+
+    asyncio.run(verify())
+
+
+def test_workspace_identity_nonce_store_outage_fails_closed(monkeypatch):
+    import asyncio
+
+    from app.security import SessionStoreUnavailable
+
+    class UnavailableStore:
+        async def set_if_absent(self, key, value, ttl):
+            raise SessionStoreUnavailable("unavailable")
+
+    monkeypatch.setattr(main_module, "store", UnavailableStore())
+
+    async def verify():
+        with pytest.raises(HTTPException) as error:
+            await main_module._consume_workspace_identity_nonce("D" * 32)
+        assert error.value.status_code == 503
+
+    asyncio.run(verify())

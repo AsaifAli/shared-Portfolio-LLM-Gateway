@@ -73,6 +73,9 @@ def test_redis_failure_does_not_fallback_to_memory(operation):
         if operation == "set":
             await session_store.set("key", "value", 60)
 
+        elif operation == "set_if_absent":
+            await session_store.set_if_absent("key", "value", 60)
+
         elif operation == "get":
             await session_store.get("key")
 
@@ -196,3 +199,43 @@ def test_memory_store_works_when_redis_is_not_configured(
         )
 
     assert asyncio.run(verify()) == "development-value"
+
+
+
+def test_memory_set_if_absent_consumes_workspace_nonce_only_once():
+    session_store = SessionStore(redis_client=None)
+
+    async def verify():
+        first = await session_store.set_if_absent("workspace-nonce:test", "1", 120)
+        second = await session_store.set_if_absent("workspace-nonce:test", "1", 120)
+        return first, second
+
+    assert asyncio.run(verify()) == (True, False)
+
+
+def test_redis_set_if_absent_uses_atomic_nx_and_expiry():
+    class AtomicRedis:
+        def __init__(self):
+            self.values = {}
+            self.calls = []
+
+        async def set(self, key, value, *, ex, nx):
+            self.calls.append((key, value, ex, nx))
+            if key in self.values:
+                return None
+            self.values[key] = value
+            return "OK"
+
+    redis = AtomicRedis()
+    session_store = SessionStore(redis_client=redis)
+
+    async def verify():
+        first = await session_store.set_if_absent("workspace-nonce:hash", "1", 120)
+        second = await session_store.set_if_absent("workspace-nonce:hash", "1", 120)
+        return first, second
+
+    assert asyncio.run(verify()) == (True, False)
+    assert redis.calls == [
+        ("workspace-nonce:hash", "1", 120, True),
+        ("workspace-nonce:hash", "1", 120, True),
+    ]

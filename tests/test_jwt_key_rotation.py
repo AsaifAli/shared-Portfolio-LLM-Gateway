@@ -1,10 +1,11 @@
+import json
 import time
 
 import jwt
 import pytest
 from fastapi import HTTPException
 
-from app.config import settings
+from app.config import Settings, settings
 from app.security import create_jwt, decode_jwt
 
 
@@ -93,3 +94,48 @@ def test_legacy_tokens_without_kid_remain_verifiable_during_overlap(monkeypatch)
     token = _token(PREVIOUS_SECRET)
 
     assert decode_jwt(token)["sid"] == "session-123"
+
+
+
+def test_configuration_accepts_bounded_key_id_map(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("GATEWAY_JWT_SECRET", CURRENT_SECRET)
+    monkeypatch.setenv(
+        "GATEWAY_JWT_PREVIOUS_KEYS_JSON",
+        json.dumps({
+            f"previous-{index}": PREVIOUS_SECRET + str(index)
+            for index in range(1, 6)
+        }),
+    )
+    monkeypatch.delenv("GATEWAY_JWT_PREVIOUS_SECRETS", raising=False)
+
+    configured = Settings()
+
+    assert len(configured.jwt_previous_keys) == 5
+
+
+def test_configuration_rejects_more_than_five_previous_key_ids(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("GATEWAY_JWT_SECRET", CURRENT_SECRET)
+    monkeypatch.setenv(
+        "GATEWAY_JWT_PREVIOUS_KEYS_JSON",
+        json.dumps({
+            f"previous-{index}": PREVIOUS_SECRET + str(index)
+            for index in range(1, 7)
+        }),
+    )
+
+    with pytest.raises(RuntimeError, match="at most five previous keys"):
+        Settings()
+
+
+def test_configuration_rejects_invalid_previous_key_id(monkeypatch):
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("GATEWAY_JWT_SECRET", CURRENT_SECRET)
+    monkeypatch.setenv(
+        "GATEWAY_JWT_PREVIOUS_KEYS_JSON",
+        json.dumps({"not a safe key id": PREVIOUS_SECRET}),
+    )
+
+    with pytest.raises(RuntimeError, match="valid IDs"):
+        Settings()

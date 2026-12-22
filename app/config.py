@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 from dataclasses import dataclass
 from typing import Any
@@ -186,14 +187,41 @@ class Settings:
             "",
         ).strip()
 
-        # Previous verification-only keys allow a bounded overlap during JWT
-        # rotation. New tokens are always signed with GATEWAY_JWT_SECRET.
+        # New tokens carry a key ID. Previous keys are verification-only and
+        # bounded to five entries so key selection remains explicit and auditable.
+        self.jwt_key_id = os.getenv("GATEWAY_JWT_KEY_ID", "primary").strip()
+        previous_keys_raw = os.getenv("GATEWAY_JWT_PREVIOUS_KEYS_JSON", "{}")
+        try:
+            previous_keys = json.loads(previous_keys_raw)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise RuntimeError("GATEWAY_JWT_PREVIOUS_KEYS_JSON must be a JSON object") from exc
+        if not isinstance(previous_keys, dict):
+            raise RuntimeError("GATEWAY_JWT_PREVIOUS_KEYS_JSON must be a JSON object")
+        if len(previous_keys) > 5:
+            raise RuntimeError("GATEWAY_JWT_PREVIOUS_KEYS_JSON supports at most five previous keys")
+        self.jwt_previous_keys = {}
+        for key_id, secret in previous_keys.items():
+            if (
+                not isinstance(key_id, str)
+                or re.fullmatch(r"[A-Za-z0-9._-]{1,64}", key_id) is None
+                or not isinstance(secret, str)
+                or len(secret) < 32
+            ):
+                raise RuntimeError("Previous Gateway JWT keys require valid IDs and secrets of at least 32 characters")
+            if key_id == self.jwt_key_id or secret == self.jwt_secret:
+                raise RuntimeError("A previous Gateway JWT key cannot reuse the active key ID or secret")
+            self.jwt_previous_keys[key_id] = secret
+
+        # Keep the former comma-separated setting only for verification of
+        # already-issued tokens that have no kid. It is also strictly bounded.
         previous_raw = os.getenv("GATEWAY_JWT_PREVIOUS_SECRETS", "")
         self.jwt_previous_secrets = list(dict.fromkeys(
             value.strip()
             for value in previous_raw.split(",")
             if value.strip() and value.strip() != self.jwt_secret
         ))
+        if len(self.jwt_previous_secrets) > 5:
+            raise RuntimeError("GATEWAY_JWT_PREVIOUS_SECRETS supports at most five legacy keys")
 
         # Development and test environments receive an ephemeral secret
         # when one is not explicitly supplied.
@@ -555,10 +583,16 @@ class Settings:
             raise RuntimeError(
                 "GATEWAY_JWT_SECRET must be at least 32 characters"
             )
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", self.jwt_key_id) is None:
+            raise RuntimeError("GATEWAY_JWT_KEY_ID must be 1-64 safe identifier characters")
         if any(len(secret) < 32 for secret in self.jwt_previous_secrets):
             raise RuntimeError(
                 "Every GATEWAY_JWT_PREVIOUS_SECRETS value must be at least 32 characters"
             )
+        if len(self.jwt_previous_keys) > 5 or any(
+            len(secret) < 32 for secret in self.jwt_previous_keys.values()
+        ):
+            raise RuntimeError("Previous Gateway JWT key configuration is invalid")
 
         self._validate_numeric_settings()
         self._validate_encryption_key()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import time
@@ -55,6 +56,27 @@ from .security import (
 
 settings.validate_runtime()
 logger = logging.getLogger(__name__)
+
+
+async def _consume_workspace_identity_nonce(nonce: str) -> None:
+    """Consume a v2 workspace assertion nonce once in the shared session store."""
+    digest = hashlib.sha256(nonce.encode("ascii")).hexdigest()
+    try:
+        consumed = await store.set_if_absent(
+            f"llm:workspace-identity-nonce:{digest}",
+            "1",
+            120,
+        )
+    except SessionStoreUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Workspace identity replay protection is temporarily unavailable.",
+        ) from exc
+    if not consumed:
+        raise HTTPException(
+            status_code=401,
+            detail="Workspace identity assertion has already been used.",
+        )
 
 class RequestSizeLimitMiddleware:
     """
@@ -362,12 +384,13 @@ async def create_session(
     workspace_client_id = request.headers.get("x-studio-workspace-client-id", "")
     workspace_timestamp = request.headers.get("x-studio-workspace-timestamp", "")
     workspace_signature = request.headers.get("x-studio-workspace-signature", "")
+    workspace_nonce = request.headers.get("x-studio-workspace-nonce", "")
     workspace_identity_values = (
         workspace_client_id,
         workspace_timestamp,
         workspace_signature,
     )
-    has_workspace_identity = any(workspace_identity_values)
+    has_workspace_identity = any(workspace_identity_values) or bool(workspace_nonce)
 
     if has_workspace_identity and not all(workspace_identity_values):
         raise HTTPException(status_code=401, detail="Incomplete workspace identity assertion")
@@ -388,7 +411,10 @@ async def create_session(
             workspace_client_id,
             workspace_timestamp,
             workspace_signature,
+            workspace_nonce or None,
         )
+        if workspace_nonce:
+            await _consume_workspace_identity_nonce(workspace_nonce)
     elif auth_parts:
         # A supplied identity token must validate; never silently downgrade an
         # expired/invalid authenticated request into an anonymous BYOK scope.
@@ -487,13 +513,19 @@ async def exchange_handoff(
         request.headers.get("x-studio-workspace-timestamp", ""),
         request.headers.get("x-studio-workspace-signature", ""),
     )
-    has_identity = any(identity_headers)
+    workspace_nonce = request.headers.get("x-studio-workspace-nonce", "")
+    has_identity = any(identity_headers) or bool(workspace_nonce)
     if has_identity and not all(identity_headers):
         raise HTTPException(status_code=401, detail="Incomplete workspace identity assertion.")
 
     expected_owner_scope = None
     if has_identity:
-        expected_owner_scope = owner_scope_for_workspace_client(*identity_headers)
+        expected_owner_scope = owner_scope_for_workspace_client(
+            *identity_headers,
+            workspace_nonce or None,
+        )
+        if workspace_nonce:
+            await _consume_workspace_identity_nonce(workspace_nonce)
 
     return await exchange_session_handoff(
         payload.code,

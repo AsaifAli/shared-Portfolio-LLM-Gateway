@@ -5,8 +5,10 @@ import uuid
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 from app import main as main_module
+import app.security as security_module
 from app.security import (
     SessionStore,
     owner_scope_for_workspace_client,
@@ -179,3 +181,44 @@ def test_workspace_identity_nonce_store_outage_fails_closed(monkeypatch):
         assert error.value.status_code == 503
 
     asyncio.run(verify())
+
+
+
+def test_gateway_session_create_rejects_replayed_v2_workspace_assertion(monkeypatch):
+    secret = "workspace-identity-secret-" + "x" * 48
+    client_id = str(uuid.uuid4())
+    nonce = "E" * 32
+    timestamp = str(int(time.time()))
+    monkeypatch.setattr(settings, "workspace_identity_secret", secret)
+    monkeypatch.setattr(settings, "redis_url", "")
+    monkeypatch.setattr(settings, "redis_token", "")
+    session_store = SessionStore(redis_client=None)
+    monkeypatch.setattr(main_module, "store", session_store)
+    monkeypatch.setattr(security_module, "store", session_store)
+
+    signature = hmac.new(
+        secret.encode(),
+        workspace_identity_signature_payload(client_id.lower(), timestamp, nonce),
+        hashlib.sha256,
+    ).hexdigest()
+    headers = {
+        "X-Studio-Workspace-Client-Id": client_id,
+        "X-Studio-Workspace-Timestamp": timestamp,
+        "X-Studio-Workspace-Nonce": nonce,
+        "X-Studio-Workspace-Signature": signature,
+    }
+    payload = {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "api_key": "gateway-test-provider-key",
+        "project": "portfolio",
+        "ttl_seconds": 600,
+    }
+
+    client = TestClient(main_module.app)
+    first = client.post("/v1/demo/session", headers=headers, json=payload)
+    second = client.post("/v1/demo/session", headers=headers, json=payload)
+
+    assert first.status_code == 200
+    assert second.status_code == 401
+    assert "already been used" in second.json()["detail"]

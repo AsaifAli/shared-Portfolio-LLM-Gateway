@@ -17,7 +17,7 @@ This gateway handles user-provided provider API credentials and bearer session J
 - API keys are supplied via server-side environment variables; provider keys are not included in JWT claims or gateway-generated browser URLs.
 
 ## BYOK compatibility and identity activation
-The Gateway's existing encrypted provider-key store, short-lived bearer JWT, `sessionStorage` token handoff and one-time exchange semantics are preserved. No HttpOnly-cookie migration was attempted because it requires a coordinated same-site/BFF change across all apps. The studio website's Supabase identity attachment is opt-in via the server-only `GATEWAY_SUPABASE_IDENTITY_ENABLED=true` runtime binding; configure both Gateway Supabase variables before enabling the flag. With the flag off, the current guest BYOK flow is unchanged.
+The Gateway retains its encrypted provider-key store, short-lived bearer JWT, and one-time project handoff semantics. The Studio BFF stores the Gateway bearer in a project-scoped HttpOnly cookie and returns only safe session metadata to browser code. The shared frontend package removes launch codes before the first request and uses same-origin cookie-authenticated requests. The Studio's Supabase identity attachment remains opt-in via the server-only `GATEWAY_SUPABASE_IDENTITY_ENABLED=true` runtime binding; configure both Gateway Supabase variables before enabling the flag. With the flag off, the current guest BYOK flow remains available.
 
 ## Important architectural note
 The Gateway returns a short-lived bearer JWT only to a trusted server-side caller. The Studio BFF stores that upstream token in a path-scoped HttpOnly cookie and never returns it to browser JavaScript. The shared frontend clients use same-origin APIs and strip caller-supplied Gateway bearer headers. Other consuming apps must use a server-side proxy or an equally narrow, short-lived session boundary; never place Gateway or provider credentials in browser-readable storage. Keep short TTLs, project-scoped audiences, no-store responses and one-time server-side handoff.
@@ -115,3 +115,16 @@ conservatism, rejection before provider invocation, and provider-rate-limit
 status preservation. These are code and GitHub Actions checks; configure limits
 only after choosing explicit token allowances for the expected workload. They
 do not establish a provider invoice cap or live deployment acceptance.
+
+
+## Key-ID JWT rotation implementation — 22 December 2026
+
+Current Gateway main commit: `0e521340c029c12f3902e4a4d5eff691c1f27367`.
+GitHub Actions: [quality run 50976205874](https://github.com/AsaifAli/shared-Portfolio-LLM-Gateway/actions/runs/50976205874) — **passed, 130 passed, 1 skipped**.
+
+- Newly issued JWTs include `kid` set by `GATEWAY_JWT_KEY_ID`.
+- A `kid`-bearing token is checked only against the active key or the exact previous key ID. Unknown IDs and mismatched signing keys fail closed.
+- `GATEWAY_JWT_PREVIOUS_KEYS_JSON` accepts at most five previous key-ID/secret pairs. The legacy `GATEWAY_JWT_PREVIOUS_SECRETS` list is also limited to five and is consulted only for pre-`kid` tokens.
+- New regression tests first failed on the previous implementation (**4 failed, 123 passed, 1 skipped**) and pass on this commit. The older rotation fixture now creates a genuine no-`kid` JWT, so it verifies the intended compatibility path.
+
+This is code/CI verification. It is not a live secret rotation, hosted deployment acceptance or external key custody exercise. Retain previous keys only for the maximum remaining session TTL and deployment overlap, and remove them after old tokens have expired.

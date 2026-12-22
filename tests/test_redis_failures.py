@@ -202,7 +202,9 @@ def test_memory_store_works_when_redis_is_not_configured(
 
 
 
-def test_memory_set_if_absent_consumes_workspace_nonce_only_once():
+def test_memory_set_if_absent_consumes_workspace_nonce_only_once(monkeypatch):
+    monkeypatch.setattr(settings, "redis_url", "")
+    monkeypatch.setattr(settings, "redis_token", "")
     session_store = SessionStore(redis_client=None)
 
     async def verify():

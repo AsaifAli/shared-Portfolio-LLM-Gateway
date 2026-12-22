@@ -3,7 +3,7 @@
 This gateway handles user-provided provider API credentials and bearer session JWTs. Treat it as a high-value credential boundary. This review is based on visible source/configuration and is not a production penetration test.
 
 ## Observed controls
-- JWTs are signed with HS256 and require standard identity/expiry claims in `app/security.py`; runtime configuration requires at least 32 characters. The current `GATEWAY_JWT_SECRET` signs new tokens; optional comma-separated `GATEWAY_JWT_PREVIOUS_SECRETS` values are verification-only during rotation and must each be at least 32 characters.
+- JWTs use HS256 and require standard identity/expiry claims. New tokens carry a `kid` selected by `GATEWAY_JWT_KEY_ID`; the active `GATEWAY_JWT_SECRET` signs new tokens. Up to five `GATEWAY_JWT_PREVIOUS_KEYS_JSON` entries are verification-only and selected only by exact `kid`. The bounded `GATEWAY_JWT_PREVIOUS_SECRETS` list is reserved for pre-`kid` tokens without a key ID. All secrets must be at least 32 characters.
 - Provider keys are encrypted before session persistence using Fernet; production requires an explicit encryption key and Redis.
 - Optional authenticated-owner binding is implemented: when `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` are configured, the Gateway verifies the supplied Supabase access token with `/auth/v1/user` (redirects/proxy environment disabled) and derives a stable opaque owner hash. Unauthenticated BYOK sessions remain supported but receive a separate per-session scope.
 - The owner scope is returned from Gateway status and carried through one-time project handoff; apps must compare it server-side, never accept a scope supplied in workflow payloads.
@@ -20,7 +20,7 @@ This gateway handles user-provided provider API credentials and bearer session J
 The Gateway's existing encrypted provider-key store, short-lived bearer JWT, `sessionStorage` token handoff and one-time exchange semantics are preserved. No HttpOnly-cookie migration was attempted because it requires a coordinated same-site/BFF change across all apps. The studio website's Supabase identity attachment is opt-in via the server-only `GATEWAY_SUPABASE_IDENTITY_ENABLED=true` runtime binding; configure both Gateway Supabase variables before enabling the flag. With the flag off, the current guest BYOK flow is unchanged.
 
 ## Important architectural note
-The Gateway returns a short-lived bearer JWT to its trusted calling service. The studio website's BFF stores that upstream token in a path-scoped HttpOnly cookie and never returns it to browser JavaScript. Other project applications must use a server-side proxy or an equally narrow, short-lived session boundary; do not place Gateway or provider credentials in localStorage. Keep short TTLs, project-scoped audiences, no-store responses and one-time server-side handoff.
+The Gateway returns a short-lived bearer JWT only to a trusted server-side caller. The Studio BFF stores that upstream token in a path-scoped HttpOnly cookie and never returns it to browser JavaScript. The shared frontend clients use same-origin APIs and strip caller-supplied Gateway bearer headers. Other consuming apps must use a server-side proxy or an equally narrow, short-lived session boundary; never place Gateway or provider credentials in browser-readable storage. Keep short TTLs, project-scoped audiences, no-store responses and one-time server-side handoff.
 
 ## Optional daily token budgets
 
@@ -35,11 +35,11 @@ The Studio now emits `studio-workspace-v2` assertions: an HMAC over the normaliz
 The Gateway temporarily accepts `studio-workspace-v1` assertions without a nonce for rolling-deployment compatibility. Those legacy assertions remain replayable within their 60-second validity window. The Studio producer in the current source tree now emits v2; remove v1 acceptance only after the deployed Studio Worker is confirmed to have rolled out the v2 producer. The assertion secret, signature and nonce must remain server-to-server; never expose them to browser code or accept a client-supplied owner scope.
 
 ## Remaining / recommended work
-1. Add strict validation for inbound message/tool JSON structures and enforce aggregate nested payload limits, not only top-level request bytes.
-2. **Key rotation:** patched with a verification-only overlap list. Set a new `GATEWAY_JWT_SECRET`, temporarily list the prior value in `GATEWAY_JWT_PREVIOUS_SECRETS`, wait at least the maximum issued session TTL (and verify revocation/active-session behavior), then remove the previous key. Never put the old key first or use it to sign new tokens. This is a single-active-key rotation model, not a multi-key `kid` registry.
-3. Add a distributed edge/WAF rate limit in addition to Redis application limits.
-4. Add request ID propagation and redact all authorization/API-key values from proxy/APM logs.
-5. Verify the website session token storage and CSP in the actual frontend; HttpOnly cookie migration must be cross-application.
+1. **Nested payload validation — CODE COMPLETE:** chat-completion message roles/content and nested payload depth, node and field counts are bounded in the inference request path; regression tests run in CI. Continue to revalidate if the accepted request schema grows.
+2. **JWT key rotation — CODE COMPLETE, operations external:** new tokens carry `kid`; exact key-ID matching selects the active or one of up to five previous verification-only keys. The legacy no-`kid` list is capped at five and used only for older tokens. Rotation still requires an operator-controlled overlap and removal after maximum token lifetime.
+3. Add a distributed edge/WAF rate limit in addition to Redis application limits (hosting configuration; not provisioned by this pass).
+4. Verify end-to-end Gateway request/correlation ID propagation and redaction in hosted proxy/APM logs.
+5. **Studio session boundary — CODE INTEGRATED:** the current Studio source emits nonce-bound v2 identity assertions and stores Gateway JWTs in project-scoped HttpOnly cookies. Confirm the deployed Worker rollout and CSP separately; keep legacy v1 verification until rollout evidence exists.
 6. Scan resolved Python dependencies and container base image for high/critical vulnerabilities.
 7. Configure GitHub/hosting/provider MFA and secret rotation outside the repository.
 
@@ -59,7 +59,7 @@ The Gateway temporarily accepts `studio-workspace-v1` assertions without a nonce
 |11|RLS|N/A — no application database|
 |12|JWT secret|PASS for configured current/previous verification keys; operational rotation still requires a controlled overlap and expiry window|
 |13|Server-side API keys|PASS — provider keys encrypted and server-side|
-|14|No localStorage tokens|PARTIAL — studio website uses a path-scoped HttpOnly BFF cookie; other consuming apps still require individual review|
+|14|No browser-readable Gateway tokens|PASS for the Studio workspace apps in the current source contract — app-scoped HttpOnly cookies; browser clients expose only safe metadata|
 |15|No default credentials|PASS in production config — missing secrets fail closed; verify deployment values|
 |16|Strict CORS|PASS — explicit origins, no credentials, production validation|
 |17|Webhook signatures|N/A — no webhook receiver|
@@ -85,7 +85,7 @@ Code-level remediations covered by this CI run:
 - New JWTs are signed only with the current `GATEWAY_JWT_SECRET`; explicitly configured previous keys are verification-only during a bounded rotation overlap.
 - Regression tests cover old-key verification, current-key signing and rejection after the previous key is removed.
 
-The documented workspace HMAC assertion remains replayable during its 60-second timestamp validity window. Closing that requires a coordinated nonce change in the external Studio Worker and Gateway; this repo deliberately does not break the existing producer contract.
+The Studio Worker source now emits nonce-bound `studio-workspace-v2`; the Gateway atomically consumes v2 nonces and rejects reuse. The Gateway still accepts nonce-free v1 during the rolling-deployment compatibility window. Confirm the deployed Worker has rolled out v2 before disabling v1. Source changes alone do not prove hosted rollout.
 
 These are source and CI results, not a live provider or production key-rotation acceptance.
 

@@ -769,11 +769,14 @@ def create_jwt(
         payload,
         settings.jwt_secret,
         algorithm="HS256",
+        headers={"kid": settings.jwt_key_id},
     )
 
 
 def decode_jwt(token: str) -> dict[str, Any]:
     current_secret = str(settings.jwt_secret or "")
+    active_key_id = str(getattr(settings, "jwt_key_id", "primary") or "primary")
+    previous_keys = getattr(settings, "jwt_previous_keys", {}) or {}
     previous_secrets = list(getattr(settings, "jwt_previous_secrets", []) or [])
     if len(current_secret) < 32:
         raise HTTPException(
@@ -781,11 +784,47 @@ def decode_jwt(token: str) -> dict[str, Any]:
             detail="Gateway JWT signing is not configured",
         )
 
+    try:
+        header = jwt.get_unverified_header(token)
+    except jwt.PyJWTError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired demo session",
+        ) from exc
+
+    token_key_id = header.get("kid")
+    if token_key_id is not None:
+        if not isinstance(token_key_id, str) or re.fullmatch(r"[A-Za-z0-9._-]{1,64}", token_key_id) is None:
+            raise HTTPException(status_code=401, detail="Invalid or expired demo session")
+        if token_key_id == active_key_id:
+            candidate_secrets = [current_secret]
+        elif isinstance(previous_keys, dict) and token_key_id in previous_keys:
+            candidate_secrets = [previous_keys[token_key_id]]
+        else:
+            # A token that declares an unknown key must never fall back to
+            # trying unrelated configured keys.
+            raise HTTPException(status_code=401, detail="Invalid or expired demo session")
+    else:
+        # Compatibility window for JWTs issued before key IDs were introduced.
+        # This path is intentionally bounded by configuration to five legacy
+        # secrets plus the active key and at most five keyed previous secrets.
+        candidate_secrets = [
+            current_secret,
+            *previous_secrets,
+            *(previous_keys.values() if isinstance(previous_keys, dict) else []),
+        ]
+
     payload = None
     last_error: Exception | None = None
-    for signing_secret in [current_secret, *previous_secrets]:
-        if not isinstance(signing_secret, str) or len(signing_secret) < 32:
+    seen_secrets: set[str] = set()
+    for signing_secret in candidate_secrets:
+        if (
+            not isinstance(signing_secret, str)
+            or len(signing_secret) < 32
+            or signing_secret in seen_secrets
+        ):
             continue
+        seen_secrets.add(signing_secret)
         try:
             payload = jwt.decode(
                 token,

@@ -954,13 +954,38 @@ async def load_session_context(
         )
 
     if record.get("workspace_identity_bound") is True:
+        workspace_nonce = request.headers.get("x-studio-workspace-nonce", "").strip()
         expected_scope = owner_scope_for_workspace_client(
             request.headers.get("x-studio-workspace-client-id", ""),
             request.headers.get("x-studio-workspace-timestamp", ""),
             request.headers.get("x-studio-workspace-signature", ""),
+            workspace_nonce or None,
         )
         if not hmac.compare_digest(expected_scope, stored_scope):
             raise HTTPException(status_code=401, detail="Demo session belongs to a different workspace.")
+
+        # The Studio's v2 assertion is deliberately one-time. Consume the
+        # nonce for every workspace-bound parent-session operation, including
+        # status, handoff and revoke. Legacy v1 assertions remain temporarily
+        # accepted without a nonce during the coordinated rollout.
+        if workspace_nonce:
+            nonce_digest = hashlib.sha256(workspace_nonce.encode("ascii")).hexdigest()
+            try:
+                consumed = await store.set_if_absent(
+                    f"llm:workspace-identity-nonce:{nonce_digest}",
+                    "1",
+                    120,
+                )
+            except SessionStoreUnavailable as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Workspace identity replay protection is temporarily unavailable.",
+                ) from exc
+            if not consumed:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Workspace identity assertion has already been used.",
+                )
 
     payload["owner_scope"] = owner_scope
     record["owner_scope"] = stored_scope

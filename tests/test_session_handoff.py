@@ -654,6 +654,82 @@ def test_workspace_handoff_is_bound_to_the_verified_workspace_identity(monkeypat
 
 
 
+def _workspace_identity_headers_v2(client_id: str, secret: str) -> dict[str, str]:
+    import hashlib
+    import hmac
+    import secrets
+    import time
+
+    timestamp = str(int(time.time()))
+    nonce = secrets.token_urlsafe(24)
+    payload = f"studio-workspace-v2\\n{client_id.lower()}\\n{timestamp}\\n{nonce}".encode()
+    signature = hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+    return {
+        "X-Studio-Workspace-Client-Id": client_id,
+        "X-Studio-Workspace-Timestamp": timestamp,
+        "X-Studio-Workspace-Nonce": nonce,
+        "X-Studio-Workspace-Signature": signature,
+    }
+
+
+def test_workspace_v2_assertion_allows_project_handoff_and_is_single_use(monkeypatch):
+    import uuid
+
+    secret = "workspace-identity-secret-" + "x" * 48
+    monkeypatch.setattr(main_module.settings, "workspace_identity_secret", secret)
+    client_id = str(uuid.uuid4())
+
+    created = client.post(
+        "/v1/demo/session",
+        headers=_workspace_identity_headers_v2(client_id, secret),
+        json={
+            "provider": "openai",
+            "model": "gpt-4o-mini",
+            "api_key": "test-api-key-123456",
+            "project": "portfolio",
+            "ttl_seconds": 600,
+        },
+    )
+    assert created.status_code == 200
+    parent_token = created.json()["access_token"]
+
+    handoff_headers = {
+        **_workspace_identity_headers_v2(client_id, secret),
+        "Authorization": f"Bearer {parent_token}",
+    }
+    issued = client.post(
+        "/v1/demo/session/handoff",
+        headers=handoff_headers,
+        json={"project": "quotesense"},
+    )
+    assert issued.status_code == 200
+    assert issued.json()["project"] == "quotesense"
+
+    replayed = client.post(
+        "/v1/demo/session/handoff",
+        headers=handoff_headers,
+        json={"project": "quotesense"},
+    )
+    assert replayed.status_code == 401
+    assert "already been used" in replayed.json()["detail"]
+
+    exchanged = client.post(
+        "/v1/demo/session/exchange",
+        headers=_workspace_identity_headers_v2(client_id, secret),
+        json={"code": issued.json()["code"], "project": "quotesense"},
+    )
+    assert exchanged.status_code == 200
+    assert exchanged.json()["target_project"] == "quotesense"
+    assert exchanged.json()["owner_scope"]
+
+    project_status = client.get(
+        "/v1/demo/session/status",
+        headers={"Authorization": f"Bearer {exchanged.json()['access_token']}"},
+    )
+    assert project_status.status_code == 200
+    assert project_status.json()["project"] == "quotesense"
+
+
 def test_workspace_delegated_project_token_is_valid_without_studio_assertion(monkeypatch):
     """Project JWTs prove a Studio-verified single-use handoff and must work in product APIs."""
     import uuid

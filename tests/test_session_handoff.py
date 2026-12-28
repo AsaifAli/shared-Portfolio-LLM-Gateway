@@ -662,7 +662,7 @@ def _workspace_identity_headers_v2(client_id: str, secret: str) -> dict[str, str
 
     timestamp = str(int(time.time()))
     nonce = secrets.token_urlsafe(24)
-    payload = f"studio-workspace-v2\\n{client_id.lower()}\\n{timestamp}\\n{nonce}".encode()
+    payload = "\\n".join(("studio-workspace-v2", client_id.lower(), timestamp, nonce)).encode()
     signature = hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
     return {
         "X-Studio-Workspace-Client-Id": client_id,
